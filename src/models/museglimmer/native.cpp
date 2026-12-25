@@ -4,6 +4,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q4k_tiled_sm86.hpp"
 
 namespace basalt::models::museglimmer {
 namespace bk = basalt::kernels;
@@ -23,7 +24,9 @@ const void* pack(const void* act, int64_t K, int rows, float* tmp, cudaStream_t 
 }
 
 void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
-    if (bk::native_mmvq_supported(m.type))
+    if (m.tiled)
+        bk::q4k_tiled_mmvq(m.w, q, y, (int) m.K, (int) m.rows, rows, st);
+    else if (bk::native_mmvq_supported(m.type))
         bk::native_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
     else
         bk::iq_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);

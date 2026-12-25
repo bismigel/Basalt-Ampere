@@ -86,6 +86,7 @@ private:
     std::unique_ptr<prefill::mmq::Context> mmq_;
     float *gate_ = nullptr, *up_ = nullptr, *hidden_ = nullptr;
     void* q8_ = nullptr;
+    uint8_t* q4_ro_ = nullptr;          // row-major copy of one tiled Q4_K matrix for the prompt MMQ
     int32_t *ids_ = nullptr, *bounds_ = nullptr;
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;

@@ -1,0 +1,38 @@
+// include/basalt/kernels/q4k_tiled_sm86.hpp - lossless 16-row tiled Q4_K blocks for decode on sm_86.
+//
+// The weights keep the GGUF Q4_K bytes but a 16-row tile of each 256-value block sits together:
+//   meta[16]  the 16 rows' 16-byte Q4_K headers (half2 dm + 12 scale bytes)
+//   qs[4][32] four sub-block pairs, lane (g, tig) holding rows g and g+8 of both nibble planes
+// This is a permutation of the row-major bytes, same size, so a model can repack in place once at load.
+// The decode product uses the existing Q8_1 activations (36-byte blocks) and INT8 tensor cores; it is
+// bitwise independent of the window width T and of a row's position in the window.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+#ifndef BASALT_CUDA_CC
+#define BASALT_CUDA_CC 0
+#endif
+
+namespace basalt::kernels {
+
+/// True when this build targets sm_86, the architecture whose decode path uses these kernels.
+constexpr bool q4k_tiled_compiled() { return BASALT_CUDA_CC == 86; }
+
+/// Device check: the compiled path may only run on an sm_86 card.
+bool q4k_tiled_supported();
+
+/// Bytes of an [N][K] Q4_K matrix (K a multiple of 256, N a multiple of 16).
+inline std::size_t q4k_tiled_bytes(int64_t K, int64_t N) {
+    return std::size_t(N) * std::size_t(K / 256) * 144u;
+}
+
+/// Repack [N][K] row-major Q4_K bytes into the tiled layout (src and dst disjoint).
+void q4k_tiled_repack(const void* src, void* dst, int K, int N, void* stream);
+/// Inverse of repack, for the prompt path's row-major MMQ on a scratch copy of one matrix.
+void q4k_tiled_unpack(const void* src, void* dst, int K, int N, void* stream);
+
+/// y [T][N] = tiled W [N][K] times the Q8_1 rows x [T][K], FP32 accumulate. Throws on bad shapes.
+void q4k_tiled_mmvq(const void* weights, const void* x_q8_1, float* y, int K, int N, int T, void* stream);
+
+}  // namespace basalt::kernels

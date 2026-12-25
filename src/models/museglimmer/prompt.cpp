@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q4k_tiled_sm86.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -58,6 +59,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
+    q4_ro_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));
@@ -68,6 +70,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
+        if constexpr (bk::q4k_tiled_compiled()) {
+            const size_t max_elems = std::max(E * F, E * qd);
+            q4_ro_ = c.take<uint8_t>(max_elems / 256 * 144);
+        }
     } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
@@ -311,8 +317,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             namespace mmq = prefill::mmq;
             if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
             mmq::quantize(x, ids == ids_ ? nullptr : ids, q8_, mat.type, mat.K, mat.K, grid, st);
+            const void* wsrc = mat.w;
+            if (mat.tiled) {
+                bk::q4k_tiled_unpack(mat.w, q4_ro_, (int) mat.K, (int) mat.rows, st);
+                wsrc = q4_ro_;
+            }
             mmq::Product p;
-            p.w = mat.w, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
+            p.w = wsrc, p.type = mat.type, p.w_rows = mat.rows, p.w_cols = mat.K;
             p.expert_bytes = mmq::matrix_bytes(mat.type, mat.rows, mat.K);
             p.n = 1, p.xq = q8_, p.bounds = bounds_, p.ids = ids, p.total_rows = p.max_rows = grid;
             p.dst = dst, p.ld_dst = packed ? mat.rows : ld;

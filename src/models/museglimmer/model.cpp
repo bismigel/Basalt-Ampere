@@ -19,6 +19,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/q4k_tiled_sm86.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -303,6 +304,8 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.K = K;
     if (!host) weight_bytes_ += t->bytes;
     m.type = t->type;
+    m.tiled = pack_.geo.native && m.type == 12 && name != "token_embd" && name.compare(0, 7, "dflash.") != 0 &&
+              !mapped_.count(t->name) && basalt::kernels::q4k_tiled_supported();
     if (m.native()) return true;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
@@ -687,6 +690,34 @@ bool MuseGlimmerModel::restore_projections() const {
 }
 
 model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if constexpr (basalt::kernels::q4k_tiled_compiled()) {
+        const core::OnDevice on(device_);
+        auto repack = [&](Mat& m) {
+            if (!m.tiled) return;
+            const size_t bytes = basalt::kernels::q4k_tiled_bytes(m.K, m.rows);
+            void* tmp = nullptr;
+            if (cudaMalloc(&tmp, bytes) != cudaSuccess) {
+                cudaGetLastError();
+                m.tiled = false;
+                basalt::log::warn("basalt museglimmer", "no room to repack one Q4_K matrix into the sm_86 decode layout; keeping row-major");
+                return;
+            }
+            try {
+                basalt::kernels::q4k_tiled_repack(m.w, tmp, (int) m.K, (int) m.rows, nullptr);
+                if (cudaMemcpy(const_cast<uint8_t*>(m.w), tmp, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
+                    throw std::runtime_error("copy");
+            } catch (const std::exception&) {
+                m.tiled = false;
+                basalt::log::warn("basalt museglimmer", "Q4_K sm_86 repack failed; keeping row-major");
+            }
+            cudaFree(tmp);
+        };
+        repack(head_);
+        for (LayerWeights& w : layers_) {
+            repack(w.q); repack(w.attn_gate); repack(w.k); repack(w.v); repack(w.o);
+            repack(w.gate); repack(w.up); repack(w.down);
+        }
+    }
     const int cards = cut_.cards();
     const bool cache = cards == 1 && exact_slot(geo(), std::max(1, req.sessions), has_drafter()) && !mapped_copies_.empty();
     if (cache && mapped_copies_.front().mat == &embd_)

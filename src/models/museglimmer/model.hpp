@@ -51,6 +51,7 @@ struct Mat {
     int64_t rows = 0, K = 0;
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    bool tiled = false;       // native Q4_K repacked into the sm_86 16-row decode layout
     bool native() const { return type != 45; }
 };
 
