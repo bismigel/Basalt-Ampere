@@ -109,6 +109,52 @@ class GlimmerBlocks(unittest.TestCase):
         self.plan.norm(self.src, "norm", 32)
         self.assertEqual(self.data(), self.norm.tobytes())
 
+    def test_shared_pack_writer(self):
+        """Both Muse Glimmer converters write through checkpoint_museglimmer.write_pack."""
+        import json
+        import time
+
+        import checkpoint_museglimmer as MG
+        from model_file import ModelFile
+
+        out = self.file.with_name("shared.basalt")
+
+        class A:
+            pass
+
+        a = A()
+        a.out = str(out)
+        a.force = True
+
+        class Job:
+            def __init__(self, writer):
+                self.writer, self.rows, self.t0 = writer, [], time.time()
+
+            def file(self, name, path):
+                self.rows.append(name)
+
+            def bytes(self, name, data):
+                self.writer.add_parts(name, [data], 4096)
+                self.rows.append(name)
+
+            def _report(self, *args):
+                pass
+
+        def extract(kv, tmp):
+            folder = tmp / "tokenizer"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "tokenizer.json").write_bytes(b"{}")
+
+        items = [("norm.weight", "F32", 0, [2], 8, lambda: b"12345678", "as_stored")]
+        with patch("tokenizer.extract_metadata", extract):
+            MG.write_pack(a, Job, lambda msg: self.fail(msg), {"tokenizer.ggml.tokens": ["a"]}, items,
+                          lambda tens: {"name": "test", "tensors": tens})
+        pack = ModelFile(str(out))
+        self.assertEqual(set(pack.names()), {"tokenizer/tokenizer.json", "gguf", "meta"})
+        meta = json.loads(pack.read("meta"))
+        self.assertEqual(meta["tensors"]["norm.weight"]["bytes"], 8)
+        self.assertEqual(pack.read("gguf"), b"12345678")
+
     def test_reject_wrong_shape_type_and_truncation(self):
         del self.src.ts["nv.scale"]
         with self.assertRaises(mg.S.ConvertError):
