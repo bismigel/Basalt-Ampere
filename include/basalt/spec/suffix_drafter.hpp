@@ -29,10 +29,12 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// Extend copies on greedy requests, and on sampled requests whose window verifies by drawing each row's own
+    /// token: a deterministic suffix proposal keeps its token exactly when that draw is the proposed token, so the
+    /// reply still has the request's distribution. Under a grammar, or for a seeded request (which leaves draw_drafts
+    /// off so a seed fixes the reply), keep the regular neural window.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool lookup_ok, bool constrained) {
+        if (!lookup_ok || constrained || room <= neural) return neural;
         return room < lookup ? (int) room : lookup;
     }
 

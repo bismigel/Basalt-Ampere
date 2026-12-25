@@ -51,8 +51,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
+    const bool lookup_ok = req_sp.greedy || (req_sp.temperature > 0.0f && req_sp.draw_drafts);
     const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
-        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
+        std::min<int64_t>(room, max_new - produced_n), lookup_ok, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
     if (most > neural) {
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
