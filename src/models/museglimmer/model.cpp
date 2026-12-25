@@ -304,7 +304,7 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.K = K;
     if (!host) weight_bytes_ += t->bytes;
     m.type = t->type;
-    m.tiled = pack_.geo.native && m.type == 12 && name != "token_embd" && name.compare(0, 7, "dflash.") != 0 &&
+    m.tiled = pack_.geo.native && m.type == 12 && name != "token_embd" &&
               !mapped_.count(t->name) && basalt::kernels::q4k_tiled_supported();
     if (m.native()) return true;
     m.scale = small_f32(name + ".scale", reads, file, err);
@@ -716,6 +716,13 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         for (LayerWeights& w : layers_) {
             repack(w.q); repack(w.attn_gate); repack(w.k); repack(w.v); repack(w.o);
             repack(w.gate); repack(w.up); repack(w.down);
+        }
+        if (draft_) {
+            for (Mat& m : draft_->fc) repack(m);
+            for (DraftLayer& w : draft_->layers) {
+                repack(w.q); repack(w.k); repack(w.v); repack(w.o);
+                repack(w.gate); repack(w.up); repack(w.down);
+            }
         }
     }
     const int cards = cut_.cards();

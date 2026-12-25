@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
     cudaFree(dback); cudaFree(dx);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         struct Shape { int k, n; };
-        const Shape shapes[] = {{6656, 6656}, {6656, 19968}, {19968, 6656}, {6656, 4096}};
+        const Shape shapes[] = {{6656, 1024}, {6656, 2048}, {6656, 6656}, {6656, 19968}, {19968, 6656}, {6656, 4096}};
         const int Ts[] = {1, 4, 16};
         cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
         for (Shape sh : shapes) {

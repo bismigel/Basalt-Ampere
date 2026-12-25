@@ -527,9 +527,15 @@ void q4k_tiled_mmvq(const void* weights, const void* x_q8_1, float* y, int K, in
                 tiled_gemv_intra_kernel<4, 1><<<gx, 128, 0, s>>>(wt, yt, xt, K, N);
             }
         }
+    } else if (N <= 1536 && chunks >= 8) {
+        // Narrow projections (k, v): one output tile per CTA and eight K slices fill the grid.
+        const unsigned gx = unsigned((N + 15) / 16);
+        if (T <= 8) tiled_intra_sk_kernel<1, 8, 1><<<dim3(gx, 1), 256, 0, s>>>(wt, y, xq, K, N, T);
+        else tiled_intra_sk_kernel<1, 8, 2><<<dim3(gx, gy), 256, 0, s>>>(wt, y, xq, K, N, T);
     } else if (N <= 10240 && chunks >= 2) {
-        // Small/medium N: split K inside each CTA so the grid fills the SMs without a global partial buffer.
-        if (N <= 8192 && chunks >= 8) {
+        // Medium N: two or four output tiles share the staged activations, with a K split inside each CTA. The narrower
+        // outputs need the smaller tiles to fill the SMs; from 6k rows four tiles win at a full 16-row window.
+        if (N <= 8192 && chunks >= 8 && (T <= 8 || N <= 4096)) {
             const unsigned gx = unsigned((N + 31) / 32);
             if (T <= 8) tiled_intra_sk_kernel<2, 4, 1><<<dim3(gx, 1), 256, 0, s>>>(wt, y, xq, K, N, T);
             else tiled_intra_sk_kernel<2, 4, 2><<<dim3(gx, gy), 256, 0, s>>>(wt, y, xq, K, N, T);

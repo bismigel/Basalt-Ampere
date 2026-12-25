@@ -9,6 +9,7 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q4k_tiled_sm86.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -250,8 +251,16 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
     const uint16_t* wb = wb_;
     if (w.type == 30) wb = reinterpret_cast<const uint16_t*>(w.w);
-    else if (w.native()) bk::dequant_bf16(w.type, w.w, 0, w.rows, w.K, wb_, st);
-    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    else if (w.native()) {
+        const void* src = w.w;
+        if (w.tiled) {
+            bk::q4k_tiled_unpack(w.w, q4_ro_, (int) w.K, (int) w.rows, st);
+            src = q4_ro_;
+        }
+        bk::dequant_bf16(w.type, src, 0, w.rows, w.K, wb_, st);
+    } else {
+        bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    }
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
@@ -313,6 +322,20 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        } else if (mat.tiled && rows <= 32) {
+            // A short prompt reads the tiled Q4_K weights directly: up to two token blocks, rather than unpacking the
+            // whole matrix to row-major for MMQ (two copies of the matrix's bytes before the product reads it).
+            float* const out = reinterpret_cast<float*>(q4_ro_);
+            bk::native_quantize_q8_1(x, q8_, (int) mat.K, rows, st);
+            bk::q4k_tiled_mmvq(mat.w, q8_, out, (int) mat.K, (int) mat.rows, rows, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(out, rows * mat.rows, mat.gguf_scale, st);
+            const int64_t ld_dst = packed ? mat.rows : ld;
+            if (ld_dst == mat.rows) {
+                cudaMemcpyAsync(dst, out, (size_t) rows * mat.rows * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            } else {
+                cudaMemcpy2DAsync(dst, (size_t) ld_dst * sizeof(float), out, (size_t) mat.rows * sizeof(float),
+                                  (size_t) mat.rows * sizeof(float), rows, cudaMemcpyDeviceToDevice, st);
+            }
         } else {
             namespace mmq = prefill::mmq;
             if (grid > rows) cudaMemsetAsync(x + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
