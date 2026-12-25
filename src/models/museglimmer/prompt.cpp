@@ -327,7 +327,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         float* dst = packed && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
-        } else if (mat.tiled && rows <= 32) {
+        } else if (mat.tiled && rows <= 32 && pos0 == 0) {
             // A short prompt reads the tiled Q4_K weights directly: up to two token blocks, rather than unpacking the
             // whole matrix to row-major for MMQ (two copies of the matrix's bytes before the product reads it).
             float* const out = reinterpret_cast<float*>(q4_ro_);
