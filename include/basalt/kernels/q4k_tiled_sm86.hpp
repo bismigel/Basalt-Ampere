@@ -34,6 +34,10 @@ void q4k_tiled_unpack(const void* src, void* dst, int K, int N, void* stream);
 
 /// y [T][N] = tiled W [N][K] times the Q8_1 rows x [T][K], FP32 accumulate. Throws on bad shapes.
 void q4k_tiled_mmvq(const void* weights, const void* x_q8_1, float* y, int K, int N, int T, void* stream);
+/// Same product; medium-N, large-K shapes (down) may split K across blocks with `partial` scratch (floats >= splits*T*N).
+/// Rows are bitwise identical across every T and across calls; the split sum order is fixed by shape, not T.
+void q4k_tiled_mmvq_splitk(const void* weights, const void* x_q8_1, float* y, int K, int N, int T,
+                           float* partial, std::size_t partial_floats, void* stream);
 
 /// One matrix of a multi-matrix call: tiled W [n_out][K], its output y [T][n_out].
 struct Q4KTiledMat {

@@ -17,15 +17,15 @@ void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float
 
 namespace {
 const void* pack(const void* act, int64_t K, int rows, float* tmp, cudaStream_t st) {
-    bk::to_f32(static_cast<const uint16_t*>(act), tmp, K * rows, st);
     void* q = tmp + K * rows;
-    bk::quantize_q8_1_rows(tmp, rows, K, q, st);
+    bk::quantize_q8_1_bf16_rows(static_cast<const uint16_t*>(act), rows, K, q, st);
     return q;
 }
 
-void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
+void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st, float* partial = nullptr,
+             std::size_t partial_floats = 0) {
     if (m.tiled)
-        bk::q4k_tiled_mmvq(m.w, q, y, (int) m.K, (int) m.rows, rows, st);
+        bk::q4k_tiled_mmvq_splitk(m.w, q, y, (int) m.K, (int) m.rows, rows, partial, partial_floats, st);
     else if (bk::native_mmvq_supported(m.type))
         bk::native_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
     else
@@ -35,7 +35,7 @@ void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
 }  // namespace
 
 void native_product(const Mat& m, const void* act, float* y, int rows, const bk::wgemm::Workspace& ws, cudaStream_t st) {
-    product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st);
+    product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st, ws.partial, ws.partial_floats);
 }
 
 void native_products(const NativeProduct* p, int n, const void* act, int rows, const bk::wgemm::Workspace& ws,
@@ -63,8 +63,9 @@ void native_products(const NativeProduct* p, int n, const void* act, int rows, c
     }
 }
 
-void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
-    product(m, q, y, rows, st);
+void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st, float* partial,
+                       std::size_t partial_floats) {
+    product(m, q, y, rows, st, partial, partial_floats);
 }
 
 bool native_ffn_gu_q8_ok(const Mat& gate, const Mat& up) {
@@ -85,7 +86,7 @@ bool native_ffn_fused_ok(const Mat& gate, const Mat& up, const Mat& down) {
 void native_ffn_fused(const Mat& gate, const Mat& up, const Mat& down, const void* act, void* q8_out, float* y, int rows,
                       const bk::wgemm::Workspace& ws, cudaStream_t st) {
     native_ffn_gu_q8(gate, up, act, q8_out, rows, ws, st);
-    product(down, q8_out, y, rows, st);
+    product(down, q8_out, y, rows, st, ws.partial, ws.partial_floats);
 }
 
 void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,

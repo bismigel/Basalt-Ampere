@@ -160,7 +160,7 @@ struct DraftOps {
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
             if (m.native()) {
-                if (k == spec::dflash2::Kind::Down && h_q8) return native_product_q8(m, a, y, R, s);
+                if (k == spec::dflash2::Kind::Down && h_q8) return native_product_q8(m, a, y, R, s, ws.partial, ws.partial_floats);
                 return native_product(m, a, y, R, ws, s);
             }
             c.fmt = kernels::wgemm::Format::Nvfp4;

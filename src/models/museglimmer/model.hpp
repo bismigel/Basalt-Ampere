@@ -74,7 +74,8 @@ struct NativeProduct {
 void native_products(const NativeProduct* p, int n, const void* act, int rows, const kernels::wgemm::Workspace& ws,
                      cudaStream_t st);
 /// A native matrix on an already packed Q8_1 activation.
-void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st);
+void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st,
+                       float* partial = nullptr, std::size_t partial_floats = 0);
 /// Whether gate/up can take the fused tiled FFN path (both tiled, same shape, N multiple of 32, scales 1).
 bool native_ffn_gu_q8_ok(const Mat& gate, const Mat& up);
 /// The fused gate+up+SwiGLU: packs `act` once and writes the BF16-rounded SwiGLU values as Q8_1 rows in `q8_out`.

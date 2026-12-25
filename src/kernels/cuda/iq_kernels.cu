@@ -44,6 +44,7 @@
 #include "mxfp4_expert_staged.cuh"
 #include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
@@ -195,6 +196,22 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
     }
+}
+
+namespace {
+__global__ void quantize_q8_1_bf16_kernel(const uint16_t* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    q8_1_store(f32_from_bf16(x[i]), y, i);
+}
+}  // namespace
+
+void quantize_q8_1_bf16_rows(const uint16_t* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+    const long long n = (long long) n_rows * n_cols;
+    if (n <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    quantize_q8_1_bf16_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    check("quantize_q8_1_bf16_rows");
 }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm) {

@@ -121,7 +121,8 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     partial = tickets = 0;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
     if (g.native) {
-        partial = (size_t) kRows * 4 * std::max({E, qd, (int64_t) g.n_ff, (int64_t) g.draft.n_ff});
+        // includes the tiled split-K down scratch: 5 splits x 64 rows x max width
+        partial = (size_t) kRows * 20 * std::max({E, qd, (int64_t) g.n_ff, (int64_t) g.draft.n_ff});
         if (g.draft.layers == 0) return;
     }
     wg::Call c[5];

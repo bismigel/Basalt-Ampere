@@ -3,8 +3,11 @@
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q4k_tiled_sm86.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -350,6 +353,77 @@ int main(int argc, char** argv) {
         cudaFree(morig); cudaFree(mwt); cudaFree(mx8); cudaFree(mxf);
         for (int i = 0; i < 4; ++i) { cudaFree(mws[i]); cudaFree(my[i]); }
     }
+    // Multi-matrix with more than two K chunks: NW_K = 2 fixes the reduction order across every T, and the single-call
+    // path (NW_K = 4) agrees within rounding.
+    {
+        const int MK = 1024, MT = 17, mn[4] = {256, 256, 128, 128};
+        std::vector<uint8_t> mw(bk::q4k_tiled_bytes(MK, 768));
+        for (auto& b : mw) b = uint8_t(rng() & 0xffu);
+        for (int row = 0; row < 768; ++row) {
+            uint8_t* p = mw.data() + (size_t) row * (MK / 256) * 144;
+            for (int blk = 0; blk < MK / 256; ++blk)
+                for (int sc = 0; sc < 2; ++sc) {
+                    const uint16_t h = sane_half();
+                    std::memcpy(p + blk * 144 + 2 * sc, &h, 2);
+                }
+        }
+        std::vector<float> mx((size_t) MT * MK);
+        for (int k = 0; k < MK; ++k) {
+            const float v = nd(rng);
+            for (int t = 0; t < MT; ++t) mx[(size_t) t * MK + k] = v;
+        }
+        void *mw3 = nullptr, *mx8 = nullptr, *mxf = nullptr;
+        float* my[4] = {};
+        void* mws[4] = {};
+        int roff = 0;
+        cudaMalloc(&mw3, mw.size());
+        cudaMemcpy(mw3, mw.data(), mw.size(), cudaMemcpyHostToDevice);
+        for (int i = 0; i < 4; ++i) {
+            const size_t wb = bk::q4k_tiled_bytes(MK, mn[i]);
+            cudaMalloc(&mws[i], wb);
+            const uint8_t* src = static_cast<const uint8_t*>(mw3) + (size_t) roff * (MK / 256) * 144;
+            bk::q4k_tiled_repack(src, mws[i], MK, mn[i], stream);
+            cudaMalloc(&my[i], (size_t) MT * mn[i] * 4);
+            roff += mn[i];
+        }
+        cudaMalloc(&mx8, bk::native_q8_1_bytes(MK, MT));
+        cudaMalloc(&mxf, mx.size() * 4);
+        cudaMemcpy(mxf, mx.data(), mx.size() * 4, cudaMemcpyHostToDevice);
+        bk::native_quantize_q8_1((const float*) mxf, mx8, MK, MT, stream);
+        std::vector<float> base[4];
+        bool rowbit = true, close = true;
+        for (int T = 1; T <= MT; ++T) {
+            bk::Q4KTiledMat mats[4];
+            for (int i = 0; i < 4; ++i) mats[i] = {mws[i], my[i], mn[i]};
+            bk::q4k_tiled_mmvq_multi(mats, 4, mx8, MK, T, stream);
+            cudaStreamSynchronize(stream);
+            for (int i = 0; i < 4; ++i) {
+                std::vector<float> got((size_t) T * mn[i]);
+                cudaMemcpy(got.data(), my[i], got.size() * 4, cudaMemcpyDeviceToHost);
+                bk::q4k_tiled_mmvq(mws[i], mx8, my[i], MK, mn[i], T, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<float> one((size_t) T * mn[i]);
+                cudaMemcpy(one.data(), my[i], one.size() * 4, cudaMemcpyDeviceToHost);
+                float dmax = 0.0f, maxabs = 0.0f;
+                for (size_t j = 0; j < got.size(); ++j) {
+                    dmax = fmaxf(dmax, fabsf(got[j] - one[j]));
+                    maxabs = fmaxf(maxabs, fabsf(one[j]));
+                }
+                if (dmax > 1e-4f * fmaxf(maxabs, 1e-6f)) close = false;
+                if (T == 1) base[i] = got;
+                for (int t = 0; t < T; ++t)
+                    for (int j = 0; j < mn[i]; ++j) {
+                        uint32_t a, b; std::memcpy(&a, &got[(size_t) t * mn[i] + j], 4);
+                        std::memcpy(&b, &base[i][j], 4);
+                        if (a != b) rowbit = false;
+                    }
+            }
+        }
+        check(rowbit, "multi-matrix long-K rows are bitwise equal across T=1..17");
+        check(close, "multi-matrix long-K agrees with the single call within rounding");
+        cudaFree(mw3); cudaFree(mx8); cudaFree(mxf);
+        for (int i = 0; i < 4; ++i) { cudaFree(mws[i]); cudaFree(my[i]); }
+    }
     // Fused FFN gate+up+SwiGLU->Q8_1: matches the separate tiled products + swiglu_bf16 + quantize path, rows bitwise
     // equal at every T.
     {
@@ -424,6 +498,78 @@ int main(int argc, char** argv) {
         check(frows, "fused FFN q8 rows are bitwise equal across T=1..17");
         cudaFree(fgr); cudaFree(fgt); cudaFree(fur); cudaFree(fut); cudaFree(fx8); cudaFree(fxf);
         cudaFree(fqtest); cudaFree(fqref); cudaFree(fbf); cudaFree(fgf); cudaFree(fuf); cudaFree(ff32);
+    }
+    // Split-K path on the FFN down shape family: rows bitwise across T, close to the unsplit kernel.
+    {
+        const int SK = 12288, SN = 256, ST = 17;   // chunks = 48 enables split-K
+        const size_t wb = bk::q4k_tiled_bytes(SK, SN);
+        void *bw = nullptr, *bt = nullptr, *part = nullptr, *bq = nullptr, *dx = nullptr;
+        float *y0 = nullptr, *y1 = nullptr;
+        cudaMalloc(&bw, wb); cudaMalloc(&bt, wb); cudaMemset(bw, 0x33, wb);
+        bk::q4k_tiled_repack(bw, bt, SK, SN, stream);
+        cudaMalloc(&bq, bk::native_q8_1_bytes(SK, ST));
+        cudaMalloc(&dx, (size_t) ST * SK * 4);
+        std::vector<float> hx((size_t) ST * SK);
+        for (int k = 0; k < SK; ++k) {
+            const float v = nd(rng);
+            for (int t = 0; t < ST; ++t) hx[(size_t) t * SK + k] = v;
+        }
+        cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+        bk::native_quantize_q8_1((const float*) dx, bq, SK, ST, stream);
+        cudaMalloc(&y0, (size_t) ST * SN * 4); cudaMalloc(&y1, (size_t) ST * SN * 4);
+        const size_t pf = (size_t) 5 * 64 * SN;
+        cudaMalloc(&part, pf * 4);
+        std::vector<float> base;
+        bool rowbit = true, close = true;
+        for (int T = 1; T <= ST; ++T) {
+            bk::q4k_tiled_mmvq_splitk(bt, bq, y1, SK, SN, T, (float*) part, pf, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(y0, y1, (size_t) T * SN * 4, cudaMemcpyDeviceToDevice);
+            bk::q4k_tiled_mmvq(bt, bq, y1, SK, SN, T, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<float> got((size_t) T * SN), one((size_t) T * SN);
+            cudaMemcpy(got.data(), y0, got.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(one.data(), y1, got.size() * 4, cudaMemcpyDeviceToHost);
+            float dmax = 0.f, maxabs = 0.f;
+            for (size_t j = 0; j < got.size(); ++j) {
+                dmax = fmaxf(dmax, fabsf(got[j] - one[j]));
+                maxabs = fmaxf(maxabs, fabsf(one[j]));
+            }
+            if (dmax > 1e-4f * fmaxf(maxabs, 1e-6f)) close = false;
+            if (T == 1) base = got;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0; j < SN; ++j) {
+                    uint32_t a, b; std::memcpy(&a, &got[(size_t) t * SN + j], 4);
+                    std::memcpy(&b, &base[j], 4);
+                    if (a != b) rowbit = false;
+                }
+        }
+        check(rowbit, "split-K down rows are bitwise equal across T=1..17");
+        check(close, "split-K down agrees with the unsplit kernel within rounding");
+        cudaFree(bw); cudaFree(bt); cudaFree(bq); cudaFree(dx); cudaFree(y0); cudaFree(y1); cudaFree(part);
+    }
+    // Direct BF16 -> Q8_1 packing matches to_f32 then quantize_q8_1_rows bit for bit.
+    {
+        const int rows = 4, cols = 512, n = rows * cols;
+        std::vector<uint16_t> hb(n);
+        for (auto& v : hb) {
+            const uint16_t raw = (uint16_t) (rng() & 0xffffu);
+            v = basalt::kernels::bf16_from_f32(basalt::kernels::f32_from_bf16(raw) * 0.25f);
+        }
+        void *db = nullptr, *df = nullptr, *dq0 = nullptr, *dq1 = nullptr;
+        const size_t qb = bk::native_q8_1_bytes(cols, rows);
+        cudaMalloc(&db, (size_t) n * 2); cudaMalloc(&df, (size_t) n * 4);
+        cudaMalloc(&dq0, qb); cudaMalloc(&dq1, qb);
+        cudaMemcpy(db, hb.data(), (size_t) n * 2, cudaMemcpyHostToDevice);
+        bk::to_f32((const uint16_t*) db, (float*) df, n, stream);
+        bk::quantize_q8_1_rows((const float*) df, rows, cols, dq0, stream);
+        bk::quantize_q8_1_bf16_rows((const uint16_t*) db, rows, cols, dq1, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<uint8_t> a(qb), b(qb);
+        cudaMemcpy(a.data(), dq0, qb, cudaMemcpyDeviceToHost);
+        cudaMemcpy(b.data(), dq1, qb, cudaMemcpyDeviceToHost);
+        check(std::memcmp(a.data(), b.data(), qb) == 0, "BF16 -> Q8_1 packing equals to_f32 + quantize_q8_1_rows bit for bit");
+        cudaFree(db); cudaFree(df); cudaFree(dq0); cudaFree(dq1);
     }
     cudaFree(dw); cudaFree(dt); cudaFree(dq); cudaFree(dy_old); cudaFree(dy_new); cudaFree(dw_f32);
     cudaFree(dback); cudaFree(dx);
