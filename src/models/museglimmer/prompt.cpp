@@ -209,7 +209,11 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
-    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    if (zero_) {   // the products' beta (0) and native alpha (1) on the device
+        const float one = 1.0f;
+        cudaMemset(zero_, 0, 2 * sizeof(float));
+        cudaMemcpy(zero_ + 1, &one, sizeof(float), cudaMemcpyHostToDevice);
+    }
     return true;
 }
 
