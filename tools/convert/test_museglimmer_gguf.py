@@ -131,7 +131,7 @@ class GlimmerBlocks(unittest.TestCase):
                 self.writer, self.rows, self.t0 = writer, [], time.time()
 
             def file(self, name, path):
-                self.rows.append(name)
+                self.bytes(name, path.read_bytes())
 
             def bytes(self, name, data):
                 self.writer.add_parts(name, [data], 4096)
