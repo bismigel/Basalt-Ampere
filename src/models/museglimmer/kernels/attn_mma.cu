@@ -121,7 +121,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 // either way. A one-row block (RG 1) over an E4M3 or int8 cache stages its raw rows a tile ahead and converts
 // each key and value as its fragment reads it, the conversion of the tiles' (so the same fp16 values reach the tensor
 // cores): a third of the shared memory, so an SM holds a few times the blocks.
-template <int RG, int KF, int kKeys = kDecKeys>
+template <int RG, int KF, int kKeys = kDecKeys, int TMODE = 0>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
     using R = RawLayout<RG, KF, kKeys>;
@@ -137,13 +137,26 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    const int h = blockIdx.y % sh.n_kv;
+    int ch = (int) blockIdx.x;
+    if constexpr (TMODE == 2) {   // the tail chunks: last and second-to-last, only where keys reach the tree root
+        if (r0 >= rows) return;
+        const Split spr = split_of(a.pos[r0], W);
+        ch = spr.chunks - 1 - (int) blockIdx.x;
+        if (ch < 0) return;
+    }
+    const int w0 = a.tree ? a.tree[(size_t) r0 * kTreeSlots] : 0;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
         const int64_t start = ch * sp.len;
         if (start >= sp.n) continue;
         const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
+        if constexpr (TMODE == 1) {
+            if (hi >= w0) continue;   // the tail chunk goes to the one-row tail launch
+        } else if constexpr (TMODE == 2) {
+            if (hi < w0) continue;
+        }
         kmin = min(kmin, lo), kmax = max(kmax, hi);
         if (j == rg) wlo = lo, whi = hi;
     }
@@ -170,7 +183,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     unsigned qf[KS][4], ql[KS][4];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
+    const int32_t* tt = (TMODE == 1) ? nullptr : (a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr);
     const bool prefix = !tt || kmax < tt[0];
     const auto cell_of = [&](int key) {
         const int64_t cell = prefix ? key : tree_cell(tt, key);
@@ -433,21 +446,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     }
 }
 
-template <int RG, int KF>
+template <int RG, int TMODE, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
-    const auto kernel = attn_mma_kernel<RG, KF>;
+    const auto kernel = attn_mma_kernel<RG, KF, kDecKeys, TMODE>;
     const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
 
-template <int RG>
+template <int RG, int TMODE>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
-    if (a.kv_type == KvType::N4) launch_kf<RG, (int) KvType::N4>(a, rows, grid, st);
-    else if (a.kv_type == KvType::F8) launch_kf<RG, (int) KvType::F8>(a, rows, grid, st);
-    else if (a.kv_type == KvType::I8) launch_kf<RG, (int) KvType::I8>(a, rows, grid, st);
-    else launch_kf<RG, (int) KvType::F16>(a, rows, grid, st);
+    if (a.kv_type == KvType::N4) launch_kf<RG, TMODE, (int) KvType::N4>(a, rows, grid, st);
+    else if (a.kv_type == KvType::F8) launch_kf<RG, TMODE, (int) KvType::F8>(a, rows, grid, st);
+    else if (a.kv_type == KvType::I8) launch_kf<RG, TMODE, (int) KvType::I8>(a, rows, grid, st);
+    else launch_kf<RG, TMODE, (int) KvType::F16>(a, rows, grid, st);
 }
 
 void check_shape(const LayerShape& sh) {
@@ -464,11 +477,18 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
+    // a window's rows share their tiles: kDecRows rows of one segment a block. A tree's rows share the prefix chunks
+    // before its root (cells at their plain positions); each row's one or two tail chunks read its own ancestor cells.
     const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
-    if (rg > 1) launch<kDecRows>(a, rows, grid, st);
-    else launch<1>(a, rows, grid, st);
+    if (d.tree && rows > 1) {
+        const unsigned chunks = (unsigned) chunk_bound(keys);
+        launch<kDecRows, 1>(a, rows, dim3(chunks, (unsigned) ((rows + kDecRows - 1) / kDecRows * d.sh.n_kv)), st);
+        launch<1, 2>(a, rows, dim3(2u, (unsigned) (rows * d.sh.n_kv)), st);
+    } else {
+        const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+        if (rg > 1) launch<kDecRows, 0>(a, rows, grid, st);
+        else launch<1, 0>(a, rows, grid, st);
+    }
     check("attn_chunks");
 }
 
