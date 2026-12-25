@@ -132,6 +132,7 @@ protected:
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    bool prefill_last_token() const override { return g_.native && !m_.cut().split() && m_.head().tiled; }
     // [vision] a picture's rows: the encoder's region borrows the prompt path's buffers (and the room planned beside the
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
@@ -288,6 +289,9 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool prefill_logits_valid_ = false;
+    int64_t prefill_logits_pos_ = -1;
+    int32_t prefill_logits_tok_ = -1;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 

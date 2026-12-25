@@ -62,6 +62,9 @@ public:
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    /// The head logits of row `last_row` of the last chunk (native tiled head), after its final norm, into `logits`.
+    void last_row_logits(const Mat& head, const float* out_norm, int64_t vocab, float out_mult, float softcap, float* logits,
+                         int last_row, int rows, cudaStream_t st);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input

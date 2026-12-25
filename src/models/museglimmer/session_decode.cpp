@@ -6,6 +6,19 @@ namespace basalt::models::museglimmer {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
+    if (prefill_logits_valid_ && r.n_tokens == 1 && r.tokens != nullptr && r.tokens[0] == prefill_logits_tok_ &&
+        r.pos == prefill_logits_pos_ && r.history_len == 0) {
+        prefill_logits_valid_ = false;
+        std::string err;
+        const int32_t* p = draw(r, 0, 1, err, stream_);
+        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (r.row_tokens) r.row_tokens[0] = p[0];
+        if (r.next_token) *r.next_token = p[0];
+        if (r.logits && core::device_copy(r.logits, logits_, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return {model::Status::Error, "museglimmer: copying the logits failed"};
+        head_rows_ = 1;
+        return {};
+    }
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the window runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;

@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q4k_tiled_sm86.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -453,6 +454,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+}
+
+void PromptPath::last_row_logits(const Mat& head, const float* out_norm, int64_t vocab, float out_mult, float softcap,
+                                 float* logits, int last_row, int rows, cudaStream_t st) {
+    (void) rows;
+    const Geometry& g = m_->geo();
+    const int E = g.n_embd;
+    bk::rms_norm_rows(x_ + (size_t) last_row * E, out_norm, tmp_, 1, E, g.rms_eps, st);
+    uint16_t* act = reinterpret_cast<uint16_t*>(gate_);
+    wg::pack(tmp_, E, E, 1, act, st);
+    bk::quantize_q8_1_bf16_rows(act, 1, E, q8_, st);
+    float* raw = up_;
+    bk::q4k_tiled_mmvq(head.w, q8_, raw, (int) head.K, (int) head.rows, 1, st);
+    if (head.gguf_scale != 1.0f) bk::scale_inplace(raw, head.rows, head.gguf_scale, st);
+    softcap_rows(raw, head.rows, 1, vocab, out_mult, softcap, logits, st);
 }
 
 }  // namespace basalt::models::museglimmer

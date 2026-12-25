@@ -44,6 +44,7 @@ Flow Request::read_prompt() {
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
+    prefill_last = runtime_.slot_session(0).prefill_last_token() && runtime_.req_imgs.empty() && req_penalty_last_n <= 0;
     // The prompt is read in two parts when it has a turn boundary past `resume` (turn_boundary): up to the conversation
     // so far, a checkpoint there, then the rest - the new turn's header (the last <|im_start|>), or a session model's last
     // token where the template writes no header.  The next request of the same chat renders the same history - but not
@@ -100,7 +101,7 @@ Flow Request::read_prompt() {
     if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
         int64_t end = runtime_.req_imgs.back().start;
         while (end < n && is_pad(ids[(size_t) end])) ++end;
-        const int64_t last = turn_at > 0 ? turn_at : n - 1;
+        const int64_t last = turn_at > 0 ? turn_at : (prefill_last ? n : n - 1);
         media_prefix_at = media_prefix_boundary(runtime_.req_imgs, std::max(resume, root_at), last);
         // exactly where the picture's rows end: a model that reads a picture as one block of rows can stop a read only
         // at a picture's edge
@@ -113,12 +114,12 @@ Flow Request::read_prompt() {
     // a scored prompt, whose parts are its window's.
     stride_at.clear();
     if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
-        const int64_t last = turn_at > 0 ? turn_at : n - 1;
+        const int64_t last = turn_at > 0 ? turn_at : (prefill_last ? n : n - 1);
         const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, prefill_last ? n : n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     std::sort(stops.begin(), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated

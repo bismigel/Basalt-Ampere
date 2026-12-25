@@ -18,15 +18,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "museglimmer: the prompt runs past the context"};
     if (model::Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    if (r.pos == 0) prefill_logits_valid_ = false;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     int windows = 0;
+    const bool final_piece = !r.more && r.rows_after == 0 && prefill_last_token() && m_.head().tiled;
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, prompt_chunk(g_) - at % prompt_chunk(g_));
+        const bool is_final = final_piece && t0 + n == r.n_tokens;
         if ((at + n - 1) % prompt_chunk(g_) >= kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
@@ -34,9 +37,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             } catch (const std::exception& e) {
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
+            if (is_final)
+                sh_->prompt.last_row_logits(m_.head(), m_.output_norm(), g_.n_vocab, g_.out_mult, g_.softcap, logits_, n - 1, n, ps);
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, ps);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
+            if (is_final) { prefill_logits_valid_ = true; prefill_logits_pos_ = at + n - 1; prefill_logits_tok_ = r.tokens[t0 + n - 1]; head_rows_ = 1; }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             head_rows_ = 0;     // no logits for these rows
         } else if (r.beside) {   // the side scratch, launched direct (a graph holds the scratch it was captured on)
@@ -49,8 +55,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         } else {
-            if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "museglimmer: " + err};
+            if (!forward(r.tokens + t0, n, at, is_final ? 1 : 0, err)) return {model::Status::Error, "museglimmer: " + err};
             draft_commit(x_->draft.dacc, n, at, stream_);
+            if (is_final) { prefill_logits_valid_ = true; prefill_logits_pos_ = at + n - 1; prefill_logits_tok_ = r.tokens[t0 + n - 1]; head_rows_ = 1; }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             ++windows;
         }

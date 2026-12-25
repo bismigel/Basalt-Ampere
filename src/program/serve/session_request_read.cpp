@@ -189,21 +189,22 @@ Flow SessionRequest::prepare_image() {
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
+    const int64_t prompt_last = prefill_last ? n : n - 1;
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
     if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
-        lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
+        lag_turn_checkpoint(to, turn_at, prompt_last, rt_.session().checkpoint_lag_rows())) {
         ck_to = turn_at;
-        to = n - 1;
+        to = prompt_last;
     }
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
     const bool first_turn_fresh =
         at == read_from && !resumed_partial &&
-        prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
+        prompt_first_windows_before_read(rt_.batch_running(), prompt_last - at, rt_.session().prefill_window_rows(),
                                          rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
@@ -231,24 +232,24 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+    if (!prefill_last && fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
         next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
         fold_p0 = at;
         at = to;
         return Flow::proceed;
     }
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
-    if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (fw > 1 && to > at && prompt_last - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
-        if (batch && (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
+        if (batch && (to == prompt_last || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
                                                       runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
             fold_p0 = at;
-            at = n - 1;
+            at = prompt_last;
             return Flow::proceed;
         }
-        if (to == n - 1)
+        if (to == prompt_last)
             if (const Flow flow = read_windows(to, fw); flow != Flow::proceed) return flow;
     }
     // A fresh picture may have used the first turn to encode. Its short prompt can ask again after that.
@@ -352,9 +353,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
+            pr.total_tokens = (int) (prompt_last - at);
             pr.rows_after = to - end;
-            pr.more = end < n - 1;
+            pr.more = end < prompt_last;
             pr.images = spans.data();
             pr.n_images = (int) spans.size();
             pr.others = rt_.batch_running();
@@ -393,9 +394,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
-            pr.total_tokens = (int) (n - 1 - at);
+            pr.total_tokens = (int) (prompt_last - at);
             pr.rows_after = to - end;
-            pr.more = end < n - 1;
+            pr.more = end < prompt_last;
             if (next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
@@ -479,7 +480,7 @@ Flow SessionRequest::read_to(int64_t to) {
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
-        if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
+        if (image && at < to && can_yield && prompt_last - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     mark_first_phase(FirstTokenTiming::Other);
     if (ck_to >= 0 &&
@@ -491,7 +492,7 @@ Flow SessionRequest::read_to(int64_t to) {
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
     mark_first_phase(FirstTokenTiming::Checkpoint);
     const bool stride = stride_checkpoint(to);
-    if ((after_image || stride) && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
+    if ((after_image || stride) && can_yield && prompt_last - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     // the part goes on past a stride: what comes between two of its chunks comes here too
     if (stride && on_grid && (ran || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
     if (stride && between) {

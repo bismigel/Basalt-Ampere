@@ -174,6 +174,7 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    bool prefill_last{};   ///< the model prefills the prompt's last token and keeps its head logits for the first window
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};
