@@ -105,6 +105,17 @@ class GlimmerBlocks(unittest.TestCase):
                 self.plan.matrix(src, ty, 256, 3)
                 self.assertEqual(self.data(), raw)
 
+    def test_nvfp4_embedding_is_refused(self):
+        w = GGUFWriter()
+        w.add("general.architecture", "muse-glimmer")
+        w.add_raw("token_embd.weight", [256, 256], "NVFP4", self.nv)
+        w.add_f32("token_embd.scale", np.array([0.125], dtype="<f4"))
+        path = self.file.with_name("nvfp4-embd.gguf")
+        w.write(path)
+        src = mg.Source(path, "muse-glimmer")
+        with self.assertRaises(mg.S.ConvertError):
+            self.plan.matrix(src, "token_embd.weight", 256, 256)
+
     def test_norm_is_already_folded(self):
         self.plan.norm(self.src, "norm", 32)
         self.assertEqual(self.data(), self.norm.tobytes())
