@@ -65,6 +65,26 @@ uint64_t place_vision_copies(std::vector<VisionCopy>& copies, uint64_t prompt, u
 
 void embedding_rows(const Mat& m, const int32_t* ids, int rows, float eps, float* out, cudaStream_t st, bool norm = true);
 void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
+/// Several native matrices on one bf16 activation: one activation pack, and a single tiled Q4_K launch when all matrices
+/// are tiled and fit the combined intra-CTA path. Each output is bitwise equal to its own native_product call.
+struct NativeProduct {
+    const Mat* m;
+    float* y;
+};
+void native_products(const NativeProduct* p, int n, const void* act, int rows, const kernels::wgemm::Workspace& ws,
+                     cudaStream_t st);
+/// A native matrix on an already packed Q8_1 activation.
+void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st);
+/// Whether gate/up can take the fused tiled FFN path (both tiled, same shape, N multiple of 32, scales 1).
+bool native_ffn_gu_q8_ok(const Mat& gate, const Mat& up);
+/// The fused gate+up+SwiGLU: packs `act` once and writes the BF16-rounded SwiGLU values as Q8_1 rows in `q8_out`.
+void native_ffn_gu_q8(const Mat& gate, const Mat& up, const void* act, void* q8_out, int rows,
+                      const kernels::wgemm::Workspace& ws, cudaStream_t st);
+/// Whether gate/up/down can take the fused tiled FFN path.
+bool native_ffn_fused_ok(const Mat& gate, const Mat& up, const Mat& down);
+/// The fused FFN: `native_ffn_gu_q8` into `q8_out`, then down into y.
+void native_ffn_fused(const Mat& gate, const Mat& up, const Mat& down, const void* act, void* q8_out, float* y, int rows,
+                      const kernels::wgemm::Workspace& ws, cudaStream_t st);
 void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
                    const kernels::wgemm::Workspace& ws, cudaStream_t st);
 

@@ -5,8 +5,10 @@
 // Copyright (c) 2026 Niko1221 and the Strata contributors. MIT License.
 #include "basalt/kernels/q4k_tiled_sm86.hpp"
 
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -415,6 +417,206 @@ __global__ void __launch_bounds__(NTILE_M * NW_K * 32) tiled_intra_sk_kernel(
 #endif
 }
 
+// Up to four tiled matrices in one grid: output tiles are numbered consecutively across the matrices, so a CTA's
+// tiles can belong to different matrices. Every tile keeps the same per-chunk and per-K-slice accumulation order as
+// q4k_tiled_mmvq's intra-CTA split path (NW_K = 4), making each output bitwise equal to its own call.
+struct Q4KTiledMultiArgs {
+    const Q4KTiledChunk* w[4];
+    float* y[4];
+    int n_out[4];
+    int n_mats;
+    int n_in;
+    int T;
+};
+
+__device__ __forceinline__ bool map_tiled_multi_tile(const Q4KTiledMultiArgs& a, int gt, int& mi, int& ltile) {
+    int base = 0;
+    for (int m = 0; m < a.n_mats; ++m) {
+        const int cnt = a.n_out[m] >> 4;
+        if (gt < base + cnt) {
+            mi = m;
+            ltile = gt - base;
+            return true;
+        }
+        base += cnt;
+    }
+    return false;
+}
+
+template <int NTILE_M, int NW_K>
+__global__ void __launch_bounds__(NTILE_M * NW_K * 32) tiled_multi_gemv_intra_kernel(
+    Q4KTiledMultiArgs a, const Q81Block* __restrict__ xq) {
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int wk = warp % NW_K, wm = warp / NW_K;
+    const int gt = int(blockIdx.x) * NTILE_M + wm;
+    int mi = -1, ltile = 0;
+    const bool tile_ok = map_tiled_multi_tile(a, gt, mi, ltile);
+    const int chunks = a.n_in >> 8;
+    const Q4KTiledChunk* w_tile = tile_ok ? a.w[mi] + size_t(ltile) * chunks : nullptr;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (tile_ok) {
+        for (int chunk = wk; chunk < chunks; chunk += NW_K)
+            q4k_tiled_chunk_dp4a_same_order(w_tile[chunk], xq + chunk * 8, acc0, acc1, g, tig);
+    }
+    __shared__ float sred[NTILE_M][NW_K][16];
+    if (tile_ok && tig == 0) {
+        sred[wm][wk][g] = acc0;
+        sred[wm][wk][g + 8] = acc1;
+    }
+    __syncthreads();
+    const int tot = NTILE_M * 16;
+    for (int idx = tid; idx < tot; idx += NTILE_M * NW_K * 32) {
+        const int tm = idx >> 4, lr = idx & 15;
+        int mi2 = -1, ltile2 = 0;
+        if (!map_tiled_multi_tile(a, int(blockIdx.x) * NTILE_M + tm, mi2, ltile2)) continue;
+        const int r = ltile2 * 16 + lr;
+        if (r < a.n_out[mi2]) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < NW_K; ++k) sum += sred[tm][k][lr];
+            a.y[mi2][r] = sum;
+        }
+    }
+}
+
+template <int NTILE_M, int NW_K, int NTILES>
+__global__ void __launch_bounds__(NTILE_M * NW_K * 32) tiled_multi_intra_sk_kernel(
+    Q4KTiledMultiArgs a, const Q81Block* __restrict__ xq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BN = NTILES * 8;
+    constexpr int NTHREADS = NTILE_M * NW_K * 32;
+    const int t_base = int(blockIdx.y) * BN;
+    if (t_base >= a.T) return;
+    const int T_cur = min(BN, a.T - t_base);
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int wk = warp % NW_K, wm = warp / NW_K;
+    const int gt = int(blockIdx.x) * NTILE_M + wm;
+    int mi = -1, ltile = 0;
+    const bool tile_ok = map_tiled_multi_tile(a, gt, mi, ltile);
+    const int chunks = a.n_in >> 8, nb32 = a.n_in >> 5;
+    const Q81Block* const xq_tile = xq + size_t(t_base) * nb32;
+    __shared__ union {
+        struct {
+            alignas(16) int8_t sxq[NW_K][BN][272];
+            alignas(16) __half sdx[NW_K][8][BN];
+            alignas(16) float sxs[NW_K][8][BN];
+        } act;
+        float red[NTILE_M][NW_K][BN][17];
+    } u;
+    float acc[NTILES][4] = {};
+    const Q4KTiledChunk* w_tile = tile_ok ? a.w[mi] + size_t(ltile) * chunks : nullptr;
+    const int grp_tid = wm * 32 + lane;
+    constexpr int GRP_T = NTILE_M * 32;
+    for (int chunk_base = 0; chunk_base < chunks; chunk_base += NW_K) {
+        const int chunk = chunk_base + wk;
+        if (chunk < chunks)
+            stage_act<BN>(xq_tile, chunk, grp_tid, GRP_T, nb32, T_cur,
+                          u.act.sxq[wk], u.act.sdx[wk], u.act.sxs[wk]);
+        __syncthreads();
+        if (tile_ok && chunk < chunks)
+            chunk_mma<NTILES>(w_tile[chunk], u.act.sxq[wk], u.act.sdx[wk], u.act.sxs[wk], acc, g, tig);
+        __syncthreads();
+    }
+    if (tile_ok) {
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int t0 = nt * 8 + 2 * tig;
+            u.red[wm][wk][t0][g] = acc[nt][0];
+            u.red[wm][wk][t0 + 1][g] = acc[nt][1];
+            u.red[wm][wk][t0][8 + g] = acc[nt][2];
+            u.red[wm][wk][t0 + 1][8 + g] = acc[nt][3];
+        }
+    }
+    __syncthreads();
+    const int tot = NTILE_M * T_cur * 16;
+    for (int idx = tid; idx < tot; idx += NTHREADS) {
+        const int lr = idx & 15;
+        const int tmp = idx >> 4;
+        const int tk = tmp % T_cur;
+        const int tm = tmp / T_cur;
+        int mi2 = -1, ltile2 = 0;
+        if (!map_tiled_multi_tile(a, int(blockIdx.x) * NTILE_M + tm, mi2, ltile2)) continue;
+        const int lrow = ltile2 * 16 + lr;
+        if (lrow < a.n_out[mi2]) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < NW_K; ++k) sum += u.red[tm][k][tk][lr];
+            a.y[mi2][size_t(t_base + tk) * a.n_out[mi2] + lrow] = sum;
+        }
+    }
+#else
+    (void) a; (void) xq;
+#endif
+}
+
+// Fused gate + up + SwiGLU -> Q8_1 for two tiled matrices of the same shape. Each warp owns one 16-row tile of either
+// gate or up; all four warps share the staged activation. Accumulation over the K chunks is sequential, matching the
+// direct large-N tiled path's order, and each output row's BF16-rounded SwiGLU is quantized with q8_1_store's exact
+// arithmetic, matching swiglu_bf16 + quantize_q8_1_rows bit for bit.
+template <int NTILES>
+__global__ void __launch_bounds__(128) tiled_ffn_gu_q8_kernel(
+    const Q4KTiledChunk* __restrict__ wg, const Q4KTiledChunk* __restrict__ wu,
+    const Q81Block* __restrict__ xq, Q81Block* __restrict__ yq, int n_in, int n_out, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BN = NTILES * 8;
+    const int t_base = int(blockIdx.y) * BN;
+    if (t_base >= T) return;
+    const int T_cur = min(BN, T - t_base);
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int chunks = n_in >> 8, nb32 = n_in >> 5;
+    const int is_u = warp >> 1;      // 0 = gate, 1 = up
+    const int half16 = warp & 1;     // 0 = rows 0..15, 1 = rows 16..31
+    const int tile = int(blockIdx.x) * 2 + half16;
+    const Q81Block* const xq_tile = xq + size_t(t_base) * nb32;
+    __shared__ union {
+        struct {
+            alignas(16) int8_t sxq[BN][272];
+            alignas(16) __half sdx[8][BN];
+            alignas(16) float sxs[8][BN];
+        } act;
+        float gu[2][BN][32];
+    } u;
+    float acc[NTILES][4] = {};
+    const Q4KTiledChunk* w_tile = (is_u ? wu : wg) + size_t(tile) * chunks;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        stage_act<BN>(xq_tile, chunk, tid, 128, nb32, T_cur, u.act.sxq, u.act.sdx, u.act.sxs);
+        __syncthreads();
+        chunk_mma<NTILES>(w_tile[chunk], u.act.sxq, u.act.sdx, u.act.sxs, acc, g, tig);
+        __syncthreads();
+    }
+    const int lr0 = half16 * 16 + g, lr1 = lr0 + 8;
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        const int t0 = nt * 8 + 2 * tig;
+        u.gu[is_u][t0][lr0] = acc[nt][0];
+        u.gu[is_u][t0 + 1][lr0] = acc[nt][1];
+        u.gu[is_u][t0][lr1] = acc[nt][2];
+        u.gu[is_u][t0 + 1][lr1] = acc[nt][3];
+    }
+    __syncthreads();
+    const int nb_out = n_out >> 5;
+    for (int tk = warp; tk < T_cur; tk += 4) {
+        const float gv = u.gu[0][tk][lane];
+        const float uv = u.gu[1][tk][lane];
+        const float v_raw = (gv / (1.0f + expf(-gv))) * uv;
+        const float v = __bfloat162float(__float2bfloat16_rn(v_raw));
+        float amax = fabsf(v), sum = v;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        const float d = q8_1_finite(amax / 127.0f);
+        const int8_t q = q8_1_quant(v, d, amax);
+        Q81Block* dst = yq + size_t(t_base + tk) * nb_out + blockIdx.x;
+        dst->qs[lane] = q;
+        if (lane == 0) dst->ds = q8_1_ds(d, sum);
+    }
+#else
+    (void) wg; (void) wu; (void) xq; (void) yq; (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
 template <int NTILES>
 __global__ void __launch_bounds__(128) tiled_tc_kernel(const Q4KTiledChunk* __restrict__ weights,
                                                        const Q81Block* __restrict__ xq, float* __restrict__ y,
@@ -509,40 +711,35 @@ void q4k_tiled_mmvq(const void* weights, const void* x_q8_1, float* y, int K, in
     const int chunks = K >> 8;
     const cudaStream_t s = (cudaStream_t) stream;
     const unsigned gy = unsigned((T + 15) / 16);
+    // Every kernel shape keeps the same K-split count across T (NW_K = 4 for N <= 10240 with at least two chunks,
+    // NW_K = 1 in sequence otherwise), so a row's FP32 accumulation order is bitwise identical at every window width.
     if (T <= 3) {
         const int nb32 = K >> 5;
         for (int t = 0; t < T; ++t) {
             const Q81Block* xt = xq + size_t(t) * nb32;
             float* yt = y + size_t(t) * N;
             if (N <= 10240 && chunks >= 2) {
-                if (N <= 8192 && chunks >= 8) {
+                if (N <= 1536) {
+                    const unsigned gx = unsigned((N + 15) / 16);
+                    tiled_gemv_intra_kernel<1, 4><<<gx, 128, 0, s>>>(wt, yt, xt, K, N);
+                } else {
                     const unsigned gx = unsigned((N + 31) / 32);
                     tiled_gemv_intra_kernel<2, 4><<<gx, 256, 0, s>>>(wt, yt, xt, K, N);
-                } else {
-                    const unsigned gx = unsigned((N + 63) / 64);
-                    tiled_gemv_intra_kernel<4, 2><<<gx, 256, 0, s>>>(wt, yt, xt, K, N);
                 }
             } else {
                 const unsigned gx = unsigned((N + 63) / 64);
                 tiled_gemv_intra_kernel<4, 1><<<gx, 128, 0, s>>>(wt, yt, xt, K, N);
             }
         }
-    } else if (N <= 1536 && chunks >= 8) {
-        // Narrow projections (k, v): one output tile per CTA and eight K slices fill the grid.
-        const unsigned gx = unsigned((N + 15) / 16);
-        if (T <= 8) tiled_intra_sk_kernel<1, 8, 1><<<dim3(gx, 1), 256, 0, s>>>(wt, y, xq, K, N, T);
-        else tiled_intra_sk_kernel<1, 8, 2><<<dim3(gx, gy), 256, 0, s>>>(wt, y, xq, K, N, T);
     } else if (N <= 10240 && chunks >= 2) {
-        // Medium N: two or four output tiles share the staged activations, with a K split inside each CTA. The narrower
-        // outputs need the smaller tiles to fill the SMs; from 6k rows four tiles win at a full 16-row window.
-        if (N <= 8192 && chunks >= 8 && (T <= 8 || N <= 4096)) {
+        if (N <= 1536) {
+            const unsigned gx = unsigned((N + 15) / 16);
+            if (T <= 8) tiled_intra_sk_kernel<1, 4, 1><<<dim3(gx, 1), 128, 0, s>>>(wt, y, xq, K, N, T);
+            else tiled_intra_sk_kernel<1, 4, 2><<<dim3(gx, gy), 128, 0, s>>>(wt, y, xq, K, N, T);
+        } else {
             const unsigned gx = unsigned((N + 31) / 32);
             if (T <= 8) tiled_intra_sk_kernel<2, 4, 1><<<dim3(gx, 1), 256, 0, s>>>(wt, y, xq, K, N, T);
             else tiled_intra_sk_kernel<2, 4, 2><<<dim3(gx, gy), 256, 0, s>>>(wt, y, xq, K, N, T);
-        } else {
-            const unsigned gx = unsigned((N + 63) / 64);
-            if (T <= 8) tiled_intra_sk_kernel<4, 2, 1><<<dim3(gx, 1), 256, 0, s>>>(wt, y, xq, K, N, T);
-            else tiled_intra_sk_kernel<4, 2, 2><<<dim3(gx, gy), 256, 0, s>>>(wt, y, xq, K, N, T);
         }
     } else if (T <= 8) {
         const unsigned gx = unsigned((N + 63) / 64);
@@ -552,6 +749,64 @@ void q4k_tiled_mmvq(const void* weights, const void* x_q8_1, float* y, int K, in
         tiled_tc_kernel<2><<<dim3(gx, gy), 128, 0, s>>>(wt, xq, y, K, N, T);
     }
     check_launch("mmvq");
+}
+
+void q4k_tiled_mmvq_multi(const Q4KTiledMat* mats, int n_mats, const void* x_q8_1, int K, int T, void* stream) {
+    if (!mats || n_mats < 1 || n_mats > 4 || !x_q8_1 || T <= 0) throw std::invalid_argument("q4k tiled multi: bad arguments");
+    if (K <= 0 || K % 256 != 0) throw std::invalid_argument("q4k tiled multi: shape needs K > 0 multiple of 256");
+    int total_tiles = 0;
+    bool combined = K >= 512;
+    for (int i = 0; i < n_mats; ++i) {
+        if (!mats[i].w || !mats[i].y || mats[i].n_out <= 0) throw std::invalid_argument("q4k tiled multi: bad matrix");
+        validate_shape(K, mats[i].n_out);
+        combined = combined && mats[i].n_out <= 10240;
+        total_tiles += mats[i].n_out >> 4;
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (!combined) {
+        for (int i = 0; i < n_mats; ++i) q4k_tiled_mmvq(mats[i].w, x_q8_1, mats[i].y, K, mats[i].n_out, T, stream);
+        return;
+    }
+    Q4KTiledMultiArgs args{};
+    for (int i = 0; i < n_mats; ++i) {
+        args.w[i] = static_cast<const Q4KTiledChunk*>(mats[i].w);
+        args.y[i] = mats[i].y;
+        args.n_out[i] = mats[i].n_out;
+    }
+    args.n_mats = n_mats;
+    args.n_in = K;
+    args.T = T;
+    const auto* xq = static_cast<const Q81Block*>(x_q8_1);
+    const unsigned gx = unsigned((total_tiles + 1) / 2);
+    if (T <= 3) {
+        const int nb32 = K >> 5;
+        for (int t = 0; t < T; ++t) {
+            Q4KTiledMultiArgs row = args;
+            for (int i = 0; i < n_mats; ++i) row.y[i] = mats[i].y + size_t(t) * mats[i].n_out;
+            tiled_multi_gemv_intra_kernel<2, 4><<<gx, 256, 0, s>>>(row, xq + size_t(t) * nb32);
+        }
+    } else {
+        const unsigned gy = unsigned((T + 15) / 16);
+        if (T <= 8) tiled_multi_intra_sk_kernel<2, 4, 1><<<dim3(gx, 1), 256, 0, s>>>(args, xq);
+        else tiled_multi_intra_sk_kernel<2, 4, 2><<<dim3(gx, gy), 256, 0, s>>>(args, xq);
+    }
+    check_launch("multi mmvq");
+}
+
+void q4k_tiled_ffn_gu_q8(const void* gate, const void* up, const void* x_q8_1, void* y_q8_1,
+                         int K, int N, int T, void* stream) {
+    if (!gate || !up || !x_q8_1 || !y_q8_1 || T <= 0) throw std::invalid_argument("q4k tiled ffn: bad arguments");
+    if (K <= 0 || K % 256 != 0 || N <= 0 || N % 32 != 0)
+        throw std::invalid_argument("q4k tiled ffn: shape needs K a multiple of 256 and N a multiple of 32");
+    const auto* wg = static_cast<const Q4KTiledChunk*>(gate);
+    const auto* wu = static_cast<const Q4KTiledChunk*>(up);
+    const auto* xq = static_cast<const Q81Block*>(x_q8_1);
+    auto* yq = static_cast<Q81Block*>(y_q8_1);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const unsigned gx = unsigned(N / 32), gy = unsigned((T + 15) / 16);
+    if (T <= 8) tiled_ffn_gu_q8_kernel<1><<<dim3(gx, 1), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+    else tiled_ffn_gu_q8_kernel<2><<<dim3(gx, gy), 128, 0, s>>>(wg, wu, xq, yq, K, N, T);
+    check_launch("ffn gu q8");
 }
 
 }  // namespace basalt::kernels

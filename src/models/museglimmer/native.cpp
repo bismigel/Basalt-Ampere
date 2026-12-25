@@ -38,6 +38,56 @@ void native_product(const Mat& m, const void* act, float* y, int rows, const bk:
     product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st);
 }
 
+void native_products(const NativeProduct* p, int n, const void* act, int rows, const bk::wgemm::Workspace& ws,
+                     cudaStream_t st) {
+    if (n <= 0) return;
+    const int64_t K = p[0].m->K;
+    bool same_k = n <= 4;
+    for (int i = 0; i < n; ++i)
+        same_k = same_k && p[i].m->native() && p[i].m->K == K;
+    if (!same_k) {
+        for (int i = 0; i < n; ++i) native_product(*p[i].m, act, p[i].y, rows, ws, st);
+        return;
+    }
+    const void* q = pack(act, K, rows, ws.partial, st);
+    bool tiled = p[0].m->tiled && (int64_t) rows > 0;
+    for (int i = 1; i < n; ++i) tiled = tiled && p[i].m->tiled;
+    if (tiled) {
+        bk::Q4KTiledMat mats[4];
+        for (int i = 0; i < n; ++i) mats[i] = {p[i].m->w, p[i].y, (int) p[i].m->rows};
+        bk::q4k_tiled_mmvq_multi(mats, n, q, (int) K, rows, st);
+        for (int i = 0; i < n; ++i)
+            if (p[i].m->gguf_scale != 1.0f) bk::scale_inplace(p[i].y, p[i].m->rows * rows, p[i].m->gguf_scale, st);
+    } else {
+        for (int i = 0; i < n; ++i) product(*p[i].m, q, p[i].y, rows, st);
+    }
+}
+
+void native_product_q8(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
+    product(m, q, y, rows, st);
+}
+
+bool native_ffn_gu_q8_ok(const Mat& gate, const Mat& up) {
+    return gate.tiled && up.tiled && gate.K == up.K && gate.rows == up.rows && gate.K > 0 && gate.K % 256 == 0 &&
+           gate.rows > 0 && gate.rows % 32 == 0 && gate.gguf_scale == 1.0f && up.gguf_scale == 1.0f;
+}
+
+void native_ffn_gu_q8(const Mat& gate, const Mat& up, const void* act, void* q8_out, int rows,
+                      const bk::wgemm::Workspace& ws, cudaStream_t st) {
+    const void* q = pack(act, gate.K, rows, ws.partial, st);
+    bk::q4k_tiled_ffn_gu_q8(gate.w, up.w, q, q8_out, (int) gate.K, (int) gate.rows, rows, st);
+}
+
+bool native_ffn_fused_ok(const Mat& gate, const Mat& up, const Mat& down) {
+    return down.native() && native_ffn_gu_q8_ok(gate, up);
+}
+
+void native_ffn_fused(const Mat& gate, const Mat& up, const Mat& down, const void* act, void* q8_out, float* y, int rows,
+                      const bk::wgemm::Workspace& ws, cudaStream_t st) {
+    native_ffn_gu_q8(gate, up, act, q8_out, rows, ws, st);
+    product(down, q8_out, y, rows, st);
+}
+
 void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
                    const bk::wgemm::Workspace& ws, cudaStream_t st) {
     float* g = ws.partial;

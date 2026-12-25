@@ -126,7 +126,8 @@ struct DraftOps {
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
-    void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows or Q8_1 blocks for the down product
+    bool h_q8 = false;          // hbuf holds Q8_1 blocks from the fused FFN
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -158,7 +159,10 @@ struct DraftOps {
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
         } else {
             const Mat& m = k == spec::dflash2::Kind::O ? L.o : L.down;
-            if (m.native()) return native_product(m, a, y, R, ws, s);
+            if (m.native()) {
+                if (k == spec::dflash2::Kind::Down && h_q8) return native_product_q8(m, a, y, R, s);
+                return native_product(m, a, y, R, ws, s);
+            }
             c.fmt = kernels::wgemm::Format::Nvfp4;
             c.K = m.K;
             c.m[0] = mat(m, y, m.rows);
@@ -168,9 +172,8 @@ struct DraftOps {
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.q.native()) {
-            native_product(L.q, a, q, R, ws, s);
-            native_product(L.k, a, k, R, ws, s);
-            return native_product(L.v, a, v, R, ws, s);
+            const NativeProduct ps[3] = {{&L.q, q}, {&L.k, k}, {&L.v, v}};
+            return native_products(ps, 3, a, R, ws, s);
         }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -183,6 +186,12 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (native_ffn_gu_q8_ok(L.gate, L.up)) {
+            native_ffn_gu_q8(L.gate, L.up, a, hbuf, R, ws, s);
+            h_q8 = true;
+            return;
+        }
+        h_q8 = false;
         if (L.gate.native()) return native_swiglu(L.gate, L.up, a, hbuf, h, R, ws, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
@@ -197,8 +206,8 @@ struct DraftOps {
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
         if (L.k.native()) {
-            native_product(L.k, a, k, n, ws, s);
-            return native_product(L.v, a, v, n, ws, s);
+            const NativeProduct ps[2] = {{&L.k, k}, {&L.v, v}};
+            return native_products(ps, 2, a, n, ws, s);
         }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;

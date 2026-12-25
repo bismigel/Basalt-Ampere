@@ -171,10 +171,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             gate = x.qg + qd * rows;
             float* k = gate + qd * rows;
             float* v = k + kd * rows;
-            native_product(w.q, x.act, x.qg, rows, x.ws, st);
-            native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
-            native_product(w.k, x.act, k, rows, x.ws, st);
-            native_product(w.v, x.act, v, rows, x.ws, st);
+            if (w.q.tiled && w.attn_gate.tiled && w.k.tiled && w.v.tiled) {
+                const NativeProduct outs[4] = {{&w.q, x.qg}, {&w.attn_gate, gate}, {&w.k, k}, {&w.v, v}};
+                native_products(outs, 4, x.act, rows, x.ws, st);
+            } else {
+                native_product(w.q, x.act, x.qg, rows, x.ws, st);
+                native_product(w.attn_gate, x.act, gate, rows, x.ws, st);
+                native_product(w.k, x.act, k, rows, x.ws, st);
+                native_product(w.v, x.act, v, rows, x.ws, st);
+            }
             p.k = k, p.v = v, p.ldq = qd, p.ldk = p.ldv = kd;
         } else {
             if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
@@ -227,6 +232,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (g_.native && native_ffn_fused_ok(w.gate, w.up, w.down)) {
+            // gate and up in one tiled kernel, their BF16-rounded SwiGLU quantized directly for down in x.act_h
+            native_ffn_fused(w.gate, w.up, w.down, x.act, x.act_h, x.mlp, rows, x.ws, st);
         } else if (g_.native) {
             native_swiglu(w.gate, w.up, x.act, x.act_h, nullptr, rows, x.ws, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
